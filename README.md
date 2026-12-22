@@ -7,7 +7,7 @@ It reproduces a refresh race, a tenant-specific 429 burst, a lost order response
 
 **Target roles** · Technical Support Engineer II · API Support Engineer · Integration Support Engineer
 
-**Development credit.** Codex built the lab and implemented the packet and scenario updates at Steve’s request. Reviewer feedback helped identify the customer-scope and HAR evidence gaps.
+Reviewer feedback helped identify the customer-scope and HAR evidence gaps.
 
 ## Quickstart
 
