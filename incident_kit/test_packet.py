@@ -292,6 +292,7 @@ class HarReviewTests(unittest.TestCase):
                     "postData": {"text": "private-request-body"},
                 },
                 "response": {"status": 504, "headers": correlation, "content": {"text": "private-response-body"}},
+                "startedDateTime": "2026-12-21T17:39:01.125-06:00",
                 "time": 31_000.3,
             },
             {
@@ -300,17 +301,52 @@ class HarReviewTests(unittest.TestCase):
                     "headers": correlation,
                 },
                 "response": {"status": 429},
+                "startedDateTime": "private-invalid-time",
             },
         ]}})
         self.assertEqual(result["requests"], [
-            {"entry": 1, "method": "POST", "route": "/v1/orders", "status": 504,
-             "duration_ms": 31_000.3, "request_alias": "har-1"},
-            {"entry": 2, "method": "GET", "route": "[redacted]", "status": 429,
-             "duration_ms": None, "request_alias": "har-1"},
+            {"entry": 1, "method": "POST", "endpoint": "endpoint-1", "route": "/v1/orders", "status": 504,
+             "started_at_utc": "2026-12-21T23:39:01.125000Z", "duration_ms": 31_000.3, "request_alias": "har-1"},
+            {"entry": 2, "method": "GET", "endpoint": "endpoint-2", "route": "[redacted]", "status": 429,
+             "started_at_utc": None, "duration_ms": None, "request_alias": "har-1"},
         ])
         output = json.dumps(result)
         for private in ("password", "fixture.invalid", "sensitive-correlation", "private-", "secret-fragment"):
             self.assertNotIn(private, output)
+
+    def test_unknown_endpoint_alias_groups_queries_without_exposing_path_or_host(self) -> None:
+        urls = (
+            "https://internal.invalid/private-user?secret=first",
+            "https://internal.invalid:443/private-user?secret=second",
+            "https://other.invalid/private-user",
+        )
+        capture = {"log": {"entries": [
+            {"request": {"method": "GET", "url": url}, "response": {"status": 429}} for url in urls
+        ]}}
+        report = inspect_har(capture)
+        self.assertEqual([row["endpoint"] for row in report["requests"]],
+                         ["endpoint-1", "endpoint-1", "endpoint-2"])
+        self.assertNotIn("private-user", json.dumps(report))
+        self.assertNotIn("internal.invalid", json.dumps(report))
+
+    def test_cli_request_id_lookup_is_separate_from_shareable_packet(self) -> None:
+        entry = {
+            "request": {"method": "GET", "url": "https://internal.invalid/v1/orders",
+                        "headers": [{"name": "X-Request-ID", "value": "private-client-id"}]},
+            "response": {"status": 500, "headers": [{"name": "X-Request-ID", "value": "private-server-id"}]},
+        }
+        capture = {"log": {"entries": [entry]}}
+        self.assertNotIn("private-server-id", json.dumps(inspect_har(capture)))
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "capture.har")
+            path.write_text(json.dumps(capture))
+            command = [sys.executable, "-m", "incident_kit", "--har", str(path), "--request-id", "1"]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout), {"entry": 1, "request_id": "private-server-id"})
+            rejected = subprocess.run(command + ["--output", str(Path(directory, "packet.json"))],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertNotIn("private-server-id", rejected.stderr)
 
     def test_har_malformed_duration_is_counted_without_echoing_input(self) -> None:
         entries = [

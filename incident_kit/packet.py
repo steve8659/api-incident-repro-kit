@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 
@@ -180,16 +181,31 @@ def _project_sql(raw: object, case: _Case) -> list[dict[str, object]]:
     return []
 
 
-def _http_url_path(value: object) -> str | None:
+def _http_endpoint(value: object) -> tuple[str, str, int, str] | None:
     if not isinstance(value, str) or len(value) > 8192 or any(char.isspace() for char in value):
         return None
     try:
         url = urlsplit(value)
         if url.scheme in {"http", "https"} and url.hostname:
-            return url.path
+            port = url.port
+            default_port = 443 if url.scheme == "https" else 80
+            return url.scheme, url.hostname, port if port is not None else default_port, url.path or "/"
     except ValueError:
         return None
     return None
+
+
+def _har_start_time(value: object) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        value,
+    ):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value).astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+    return stamp.isoformat().replace("+00:00", "Z")
 
 
 def _har_request_id(headers: object) -> str | None:
@@ -211,11 +227,31 @@ def _har_request_id(headers: object) -> str | None:
     return None
 
 
-def inspect_har(raw: object) -> dict[str, object]:
-    """Summarize bounded HAR metadata and alias identifiers within this capture only."""
+def _har_entries(raw: object) -> list | None:
     log = raw.get("log") if isinstance(raw, Mapping) else None
     entries = log.get("entries") if isinstance(log, Mapping) else None
-    if not isinstance(entries, list):
+    return entries if isinstance(entries, list) else None
+
+
+def _request_id_for_entry(entry: Mapping) -> str | None:
+    request, response = entry.get("request"), entry.get("response")
+    response_id = _har_request_id(response.get("headers")) if isinstance(response, Mapping) else None
+    return response_id or (_har_request_id(request.get("headers")) if isinstance(request, Mapping) else None)
+
+
+def request_id_for_har_entry(raw: object, index: int) -> str | None:
+    """Look up one identifier in the original local capture."""
+    entries = _har_entries(raw)
+    if entries is None or not 1 <= index <= len(entries):
+        return None
+    entry = entries[index - 1]
+    return _request_id_for_entry(entry) if isinstance(entry, Mapping) else None
+
+
+def inspect_har(raw: object) -> dict[str, object]:
+    """Summarize bounded HAR metadata and alias identifiers within this capture only."""
+    entries = _har_entries(raw)
+    if entries is None:
         return {
             "capture_structure": "invalid",
             "entry_count": 0,
@@ -231,6 +267,7 @@ def inspect_har(raw: object) -> dict[str, object]:
     issues: Counter[str] = Counter()
     statuses: Counter[str] = Counter()
     aliases: dict[str, str] = {}
+    endpoints: dict[tuple[str, str, int, str], str] = {}
     failures: list[dict[str, object]] = []
     other: list[dict[str, object]] = []
     for index, entry in enumerate(entries, 1):
@@ -243,11 +280,11 @@ def inspect_har(raw: object) -> dict[str, object]:
             issues["invalid_request_metadata"] += 1
             continue
         method = request.get("method")
-        path = _http_url_path(request.get("url"))
+        endpoint = _http_endpoint(request.get("url"))
         if (
             not isinstance(method, str)
             or method not in _HTTP_METHODS
-            or path is None
+            or endpoint is None
         ):
             issues["invalid_request_metadata"] += 1
             continue
@@ -270,14 +307,17 @@ def inspect_har(raw: object) -> dict[str, object]:
         details = failures if status == 0 or status >= 400 else other
         if len(details) == _MAX_ROWS:
             continue
+        path = endpoint[3]
         row = {
             "entry": index,
             "method": method,
+            "endpoint": endpoints.setdefault(endpoint, f"endpoint-{len(endpoints) + 1}"),
             "route": path if path in _HAR_ROUTES else "[redacted]",
+            "started_at_utc": _har_start_time(entry.get("startedDateTime")),
             "status": status,
             "duration_ms": time_ms,
         }
-        request_id = _har_request_id(response.get("headers")) or _har_request_id(request.get("headers"))
+        request_id = _request_id_for_entry(entry)
         if request_id is not None:
             row["request_alias"] = aliases.setdefault(request_id, f"har-{len(aliases) + 1}")
         details.append(row)
