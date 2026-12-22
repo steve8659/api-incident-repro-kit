@@ -1,0 +1,74 @@
+[
+  {
+    "case": "idempotency-conflict",
+    "customer_update": "The local reproduction observed failures on 1 of 4 fixture requests. Reuse the original key only for a retry of the same operation. Use a new key for a new order.",
+    "engineering": {
+      "impact": {
+        "affected_tenants": 1,
+        "omitted_event_rows": 0,
+        "requests_observed": 4,
+        "requests_with_failure": 1,
+        "scope": "accepted evidence in this local fixture",
+        "tenants_observed": 2
+      },
+      "reproduction": [
+        "Create a fixture order and repeat the same operation with the same key.",
+        "Reuse the fixture key with changed order details and compare the response.",
+        "Check the number of orders stored for each fixture tenant."
+      ],
+      "request_chronology": [
+        {
+          "code": "created",
+          "method": "POST",
+          "request_id": "req-1",
+          "route": "/v1/orders",
+          "status": 201,
+          "tenant": "tenant-1",
+          "tick": 1
+        },
+        {
+          "code": "replayed",
+          "method": "POST",
+          "request_id": "req-2",
+          "route": "/v1/orders",
+          "status": 200,
+          "tenant": "tenant-1",
+          "tick": 1
+        },
+        {
+          "code": "idempotency_conflict",
+          "method": "POST",
+          "request_id": "req-3",
+          "route": "/v1/orders",
+          "status": 409,
+          "tenant": "tenant-1",
+          "tick": 1
+        },
+        {
+          "code": "created",
+          "method": "POST",
+          "request_id": "req-4",
+          "route": "/v1/orders",
+          "status": 201,
+          "tenant": "tenant-2",
+          "tick": 1
+        }
+      ],
+      "sql_checks": [
+        {
+          "query": "SELECT tenant, COUNT(*) AS order_count FROM orders GROUP BY tenant ORDER BY tenant",
+          "rows": [
+            [
+              "tenant-1",
+              1
+            ],
+            [
+              "tenant-2",
+              1
+            ]
+          ]
+        }
+      ]
+    }
+  }
+]
