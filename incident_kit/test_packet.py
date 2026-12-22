@@ -6,6 +6,7 @@ import json
 import unittest
 
 from .packet import build_packet, inspect_har
+from .scenarios import WEBHOOK_CHECK, run_case
 
 
 def _rate_event(
@@ -31,6 +32,65 @@ def _rate_event(
 
 
 class EscalationPacketTests(unittest.TestCase):
+    def test_refresh_race_update_explains_the_rejected_refresh_and_next_action(self) -> None:
+        packet = build_packet(run_case("refresh-race"))
+        update = packet["customer_update"]
+        self.assertIn("One sign-in refresh succeeded, and another for the same account was rejected.", update)
+        self.assertIn("Have one worker refresh the sign-in at a time", update)
+        self.assertIn("If the next refresh fails, send support the request ID and timestamp.", update)
+        self.assertNotIn("fixture requests", update)
+        self.assertEqual(packet["engineering"]["impact"]["requests_with_failure"], 1)
+
+    def test_refresh_update_ignores_success_from_another_account_or_attempt(self) -> None:
+        rejected = {
+            "request_id": "req-1", "tenant": "tenant-1", "method": "POST", "route": "/oauth/refresh",
+            "code": "invalid_grant", "status": 400, "tick": 1,
+        }
+        accepted = {**rejected, "request_id": "req-2", "code": "refresh_rotated", "status": 200}
+        for changes in ({"tenant": "tenant-2"}, {"tick": 2}, {"request_id": "req-1"}, {"tick": None}):
+            with self.subTest(changes=changes):
+                update = build_packet({
+                    "case": "refresh-race",
+                    "events": [rejected, {**accepted, **changes}],
+                })["customer_update"]
+                self.assertIn("A sign-in refresh was rejected.", update)
+                self.assertNotIn("succeeded", update)
+
+    def test_webhook_update_explains_delay_confirmed_receipt_and_next_action(self) -> None:
+        packet = build_packet(run_case("webhook-retry"))
+        update = packet["customer_update"]
+        self.assertIn("Your webhook delivery was delayed when the receiver was unavailable.", update)
+        self.assertIn("after the retry interval and stored one receipt.", update)
+        self.assertIn("original delivery ID", update)
+        self.assertIn("if the event is still missing after the next retry", update)
+        self.assertNotIn("fixture requests", update)
+        self.assertEqual(packet["engineering"]["impact"]["requests_with_failure"], 1)
+
+    def test_webhook_update_requires_accepted_retry_and_receipt_for_same_account(self) -> None:
+        delayed = {
+            "request_id": "req-1", "tenant": "tenant-1", "method": "POST", "route": "/v1/webhook",
+            "code": "delivery_retry", "status": 503, "tick": 1, "retry_after": 2,
+        }
+        accepted = {
+            **delayed, "request_id": "req-2", "code": "delivery_accepted", "status": 204, "tick": 3,
+        }
+        for changes, receipts in (
+            ({"tenant": "tenant-2"}, [["tenant-1", 1]]),
+            ({"tick": 2}, [["tenant-1", 1]]),
+            ({"request_id": "req-1"}, [["tenant-1", 1]]),
+            ({"code": "delivery_replayed", "status": 200}, [["tenant-1", 1]]),
+            ({}, [["tenant-2", 1]]),
+            ({}, []),
+        ):
+            with self.subTest(changes=changes, receipts=receipts):
+                update = build_packet({
+                    "case": "webhook-retry",
+                    "events": [delayed, {**accepted, **changes}],
+                    "sql_checks": [{"query": WEBHOOK_CHECK, "rows": receipts}],
+                })["customer_update"]
+                self.assertIn("Your webhook delivery was delayed", update)
+                self.assertNotIn("accepted a later delivery", update)
+
     def test_customer_update_omits_internal_rows_and_explicit_secrets(self) -> None:
         packet = build_packet({"case": "rate-limit", "events": [_rate_event()]})
         output = json.dumps(packet)

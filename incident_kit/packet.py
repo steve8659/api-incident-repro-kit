@@ -310,6 +310,67 @@ def _rate_limit_update(events: list[dict[str, object]], blocked: list[dict[str, 
     return f"The rate limit blocked {blocked_count} of {burst_count} requests during the burst.{recovery} {guidance}"
 
 
+def _refresh_race_update(events: list[dict[str, object]], rejected: list[dict[str, object]]) -> str:
+    guidance = (
+        "Have one worker refresh the sign-in at a time and let the others use the updated credentials. "
+        "If the next refresh fails, send support the request ID and timestamp."
+    )
+    if not rejected:
+        return f"The available evidence shows no rejected sign-in refresh. {guidance}"
+
+    affected_windows = {
+        (event["tenant"], event["tick"]) for event in rejected if "tick" in event
+    }
+    rejected_ids = {event["request_id"] for event in rejected}
+    if any(
+        event["code"] == "refresh_rotated"
+        and (event["tenant"], event.get("tick")) in affected_windows
+        and event["request_id"] not in rejected_ids
+        for event in events
+    ):
+        return f"One sign-in refresh succeeded, and another for the same account was rejected. {guidance}"
+
+    return f"A sign-in refresh was rejected. {guidance}"
+
+
+def _webhook_retry_update(
+    events: list[dict[str, object]], delayed: list[dict[str, object]], sql_checks: list[dict[str, object]]
+) -> str:
+    guidance = (
+        "Let the webhook retry with its original delivery ID, and send that ID and the failed request's "
+        "timestamp to support if the event is still missing after the next retry."
+    )
+    if not delayed:
+        return f"The available evidence shows no webhook attempts rejected for retry. {guidance}"
+
+    update = "Your webhook delivery was delayed when the receiver was unavailable."
+    tenant = delayed[0]["tenant"]
+    deadlines: list[int] = []
+    for event in delayed:
+        tick, wait = event.get("tick"), event.get("retry_after")
+        if event["tenant"] != tenant or not isinstance(tick, int) or not isinstance(wait, int):
+            return f"{update} {guidance}"
+        deadlines.append(tick + max(1, wait))
+
+    delayed_ids = {event["request_id"] for event in delayed}
+    retry_at = max(deadlines)
+    accepted_after_retry = any(
+        event["code"] == "delivery_accepted"
+        and event["tenant"] == tenant
+        and event["request_id"] not in delayed_ids
+        and isinstance(event.get("tick"), int)
+        and event["tick"] >= retry_at
+        for event in events
+    )
+    receipt_counts = [row[1] for row in sql_checks[0]["rows"] if row[0] == tenant] if sql_checks else []
+    if accepted_after_retry and receipt_counts == [1]:
+        update += (
+            " The receiver accepted a later delivery for the same account after the retry interval "
+            "and stored one receipt."
+        )
+    return f"{update} {guidance}"
+
+
 def _lost_order_update(
     events: list[dict[str, object]], sql_checks: list[dict[str, object]], guidance: str
 ) -> str:
@@ -365,6 +426,10 @@ def build_packet(report: Mapping[str, object]) -> dict[str, object]:
     sql_checks = _project_sql(report.get("sql_checks"), case)
     if case_name == "rate-limit":
         customer_update = _rate_limit_update(events, failed)
+    elif case_name == "refresh-race":
+        customer_update = _refresh_race_update(events, failed)
+    elif case_name == "webhook-retry":
+        customer_update = _webhook_retry_update(events, failed, sql_checks)
     elif case_name == "lost-order-response":
         customer_update = _lost_order_update(events, sql_checks, case.customer_action)
     elif contract_rejections:
