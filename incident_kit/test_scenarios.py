@@ -42,6 +42,28 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(result["sql_checks"][0]["rows"], [["tenant-1", 1], ["tenant-2", 1]])
         self.assertNotIn("fixture-order", json.dumps(build_packet(result)))
 
+    def test_order_response_lost_after_commit_replays_without_a_second_order(self) -> None:
+        result = run_case("lost-order-response")
+        observations = result["observations"]
+        self.assertFalse(observations["initial_response_received"])
+        self.assertEqual(observations["orders_after_response_loss"], 1)
+        self.assertEqual(observations["same_key_retry_status"], 200)
+        self.assertEqual(observations["orders_after_same_key_retry"], 1)
+        self.assertEqual(observations["control_orders_after_new_key"], 2)
+        committed, replayed, first_control, second_control = result["events"]
+        self.assertEqual(committed["request_id"], observations["committed_request_id"])
+        self.assertEqual(committed["response_delivery"], "dropped")
+        self.assertEqual(committed["status"], 201)
+        self.assertEqual(committed["code"], "created")
+        self.assertEqual(replayed["request_id"], observations["replay_request_id"])
+        self.assertEqual(replayed["tenant"], committed["tenant"])
+        self.assertEqual(replayed["code"], "replayed")
+        for event in (first_control, second_control):
+            self.assertEqual(event["tenant"], observations["control_tenant"])
+            self.assertEqual(event["code"], "created")
+            self.assertNotIn("response_delivery", event)
+        self.assertEqual(result["sql_checks"][0]["rows"], [["tenant-1", 1], ["tenant-2", 2]])
+
     def test_webhook_retry_and_replay_commit_one_receipt(self) -> None:
         result = run_case("webhook-retry")
         self.assertEqual([row["status"] for row in result["events"]], [503, 204, 200])
@@ -62,7 +84,10 @@ class ScenarioTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(
             [packet["case"] for packet in payload],
-            ["refresh-race", "rate-limit", "idempotency-conflict", "webhook-retry", "malformed-har"],
+            [
+                "refresh-race", "rate-limit", "idempotency-conflict",
+                "lost-order-response", "webhook-retry", "malformed-har",
+            ],
         )
         self.assertFalse(result.stderr)
 

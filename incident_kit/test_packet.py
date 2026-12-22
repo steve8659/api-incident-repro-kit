@@ -13,6 +13,7 @@ def _rate_event(
     tenant: str = "tenant-1",
     outcome: str = "quota_exceeded",
     status: int = 429,
+    tick: int = 2,
 ) -> dict[str, object]:
     return {
         "request_id": request_id,
@@ -21,7 +22,7 @@ def _rate_event(
         "route": "/v1/usage",
         "status": status,
         "code": outcome,
-        "tick": 2,
+        "tick": tick,
         "retry_after": 15,
         "headers": {"Authorization": "fixture-secret"},
         "message": "should-not-be-shared",
@@ -61,6 +62,73 @@ class EscalationPacketTests(unittest.TestCase):
         self.assertEqual(scope["requests_with_failure"], 2)
         self.assertEqual(scope["tenants_observed"], 2)
         self.assertEqual(scope["affected_tenants"], 1)
+
+    def test_customer_update_scopes_burst_and_reports_verified_recovery(self) -> None:
+        events = [
+            _rate_event(f"req-{index}", outcome="usage_ok", status=200)
+            for index in range(1, 4)
+        ]
+        events.extend([
+            _rate_event("req-4"),
+            _rate_event("req-5"),
+            _rate_event("req-6", "tenant-2", "usage_ok", 200),
+            _rate_event("req-7", "tenant-1", "usage_ok", 200, tick=17),
+        ])
+        packet = build_packet({"case": "rate-limit", "events": events})
+        update = packet["customer_update"]
+        self.assertIn("blocked 2 of 5 requests during the burst", update)
+        self.assertIn("succeeded after the retry window", update)
+        self.assertIn("Retry-After", update)
+        self.assertEqual(packet["engineering"]["impact"]["requests_observed"], 7)
+
+    def test_rate_limit_does_not_credit_other_tenants_or_early_success_as_recovery(self) -> None:
+        packet = build_packet({
+            "case": "rate-limit",
+            "events": [
+                _rate_event(),
+                _rate_event("req-2", "tenant-2", "usage_ok", 200, tick=20),
+                _rate_event("req-3", "tenant-1", "usage_ok", 200, tick=16),
+            ],
+        })
+        self.assertNotIn("succeeded after", packet["customer_update"])
+
+    def test_order_conflict_is_an_expected_rejection(self) -> None:
+        packet = build_packet({
+            "case": "idempotency-conflict",
+            "events": [{
+                "request_id": "req-1", "tenant": "tenant-1", "method": "POST",
+                "route": "/v1/orders", "status": 409, "code": "idempotency_conflict",
+            }],
+        })
+        impact = packet["engineering"]["impact"]
+        self.assertEqual(impact["requests_with_failure"], 0)
+        self.assertEqual(impact["requests_with_expected_rejection"], 1)
+        self.assertEqual(impact["affected_tenants"], 0)
+        self.assertIn("rejected an order request", packet["customer_update"])
+
+    def test_lost_order_response_is_distinct_from_http_failure_and_shows_replay(self) -> None:
+        order = {"tenant": "tenant-1", "method": "POST", "route": "/v1/orders"}
+        packet = build_packet({
+            "case": "lost-order-response",
+            "events": [
+                {**order, "request_id": "req-1", "status": 201, "code": "created",
+                 "response_delivery": "dropped", "idempotency_key": "fixture-private-token"},
+                {**order, "request_id": "req-2", "status": 200, "code": "replayed"},
+                {**order, "request_id": "req-3", "status": 201, "code": "created",
+                 "response_delivery": "fixture-private-token", "tenant": "tenant-2"},
+            ],
+            "sql_checks": [{
+                "query": "SELECT tenant, COUNT(*) AS order_count FROM orders GROUP BY tenant ORDER BY tenant",
+                "rows": [["tenant-1", 1], ["tenant-2", 2]],
+            }],
+        })
+        engineering = packet["engineering"]
+        self.assertEqual(engineering["impact"]["requests_with_failure"], 0)
+        self.assertEqual(engineering["impact"]["requests_with_lost_response"], 1)
+        self.assertEqual(engineering["impact"]["affected_tenants"], 1)
+        self.assertEqual(engineering["request_chronology"][0]["response_delivery"], "dropped")
+        self.assertIn("left one stored order", packet["customer_update"])
+        self.assertNotIn("fixture-private-token", json.dumps(packet))
 
     def test_conflicting_identifiers_and_wrong_outcomes_are_omitted(self) -> None:
         packet = build_packet(
@@ -112,7 +180,7 @@ class HarReviewTests(unittest.TestCase):
         self.assertEqual(result["issues"], {"missing_entries_array": 1})
         self.assertNotIn("private-request-body", json.dumps(result))
 
-    def test_har_distinguishes_malformed_rows_and_preserves_only_counts(self) -> None:
+    def test_har_distinguishes_malformed_rows_without_leaking_capture_fields(self) -> None:
         request = {
             "method": "GET",
             "url": "https://example.invalid/private-path?secret=should-not-leak",
@@ -135,6 +203,7 @@ class HarReviewTests(unittest.TestCase):
         self.assertEqual(result["valid_entries"], 2)
         self.assertEqual(result["malformed_entries"], 4)
         self.assertEqual(result["status_counts"], {"0": 1, "200": 1})
+        self.assertEqual([row["entry"] for row in result["requests"]], [1, 2])
         self.assertEqual(
             result["issues"],
             {
@@ -147,6 +216,48 @@ class HarReviewTests(unittest.TestCase):
         output = json.dumps(result)
         self.assertNotIn("secret", output)
         self.assertNotIn("private", output)
+
+    def test_har_preserves_safe_diagnostics_and_aliases_repeated_request_ids(self) -> None:
+        correlation = [{"name": "X-Request-ID", "value": "sensitive-correlation-1"}]
+        result = inspect_har({"log": {"entries": [
+            {
+                "request": {
+                    "method": "POST",
+                    "url": "https://user:password@fixture.invalid/v1/orders?token=private-query#secret-fragment",
+                    "headers": [{"name": "Authorization", "value": "Bearer private-auth"}],
+                    "postData": {"text": "private-request-body"},
+                },
+                "response": {"status": 504, "headers": correlation, "content": {"text": "private-response-body"}},
+                "time": 31_000.3,
+            },
+            {
+                "request": {
+                    "method": "GET", "url": "https://fixture.invalid/people/private-identifier",
+                    "headers": correlation,
+                },
+                "response": {"status": 429},
+            },
+        ]}})
+        self.assertEqual(result["requests"], [
+            {"entry": 1, "method": "POST", "route": "/v1/orders", "status": 504,
+             "duration_ms": 31_000.3, "request_alias": "har-1"},
+            {"entry": 2, "method": "GET", "route": "[redacted]", "status": 429,
+             "duration_ms": None, "request_alias": "har-1"},
+        ])
+        output = json.dumps(result)
+        for private in ("password", "fixture.invalid", "sensitive-correlation", "private-", "secret-fragment"):
+            self.assertNotIn(private, output)
+
+    def test_har_malformed_duration_is_counted_without_echoing_input(self) -> None:
+        entries = [
+            {"request": {"method": "GET", "url": "https://fixture.invalid/v1/orders"},
+             "response": {"status": 200}, "time": value}
+            for value in (-1, True, float("inf"), "private-timing-value", None)
+        ]
+        result = inspect_har({"log": {"entries": entries}})
+        self.assertEqual(result["issues"], {"invalid_time": 5})
+        self.assertEqual(result["requests"], [])
+        self.assertNotIn("private-timing-value", json.dumps(result))
 
     def test_har_review_reports_unreviewed_rows_at_the_processing_limit(self) -> None:
         result = inspect_har({"log": {"entries": ["malformed"] * 1001}})

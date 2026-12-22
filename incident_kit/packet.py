@@ -10,9 +10,11 @@ from urllib.parse import urlsplit
 
 
 _MAX_ROWS = 1000
+_MAX_HEADERS = 100
 _REQUEST_ID = re.compile(r"req-[1-9][0-9]{0,7}")
 _TENANT_ID = re.compile(r"tenant-[1-9][0-9]{0,7}")
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_REQUEST_ID_HEADERS = frozenset({"x-request-id", "request-id", "x-correlation-id"})
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,20 @@ _CASES = {
         "SELECT tenant, COUNT(*) AS order_count FROM orders GROUP BY tenant ORDER BY tenant",
         1,
     ),
+    "lost-order-response": _Case(
+        "POST",
+        "/v1/orders",
+        {"created": 201, "replayed": 200},
+        (
+            "Commit a fixture order and close the connection before delivering the response.",
+            "Retry with the original idempotency key and match the replay to the committed order.",
+            "Use a different key in the control tenant and compare the persisted order counts.",
+        ),
+        "Reuse the original idempotency key for this order. If the retry fails, share the first attempt's timestamp "
+        "and any request ID you received.",
+        "SELECT tenant, COUNT(*) AS order_count FROM orders GROUP BY tenant ORDER BY tenant",
+        1,
+    ),
     "webhook-retry": _Case(
         "POST",
         "/v1/webhook",
@@ -80,6 +96,7 @@ _CASES = {
         1,
     ),
 }
+_HAR_ROUTES = frozenset(case.route for case in _CASES.values())
 
 
 def _matches_alias(value: object, pattern: re.Pattern[str]) -> bool:
@@ -90,7 +107,9 @@ def _bounded_int(value: object) -> bool:
     return type(value) is int and 0 <= value <= 1_000_000_000
 
 
-def _project_events(raw: object, case: _Case) -> tuple[list[dict[str, object]], int]:
+def _project_events(
+    raw: object, case: _Case, *, include_delivery: bool = False
+) -> tuple[list[dict[str, object]], int]:
     events = raw if isinstance(raw, list) else []
     projected: list[dict[str, object]] = []
     tenants_by_request: dict[str, set[str]] = {}
@@ -122,6 +141,8 @@ def _project_events(raw: object, case: _Case) -> tuple[list[dict[str, object]], 
             value = event.get(field)
             if _bounded_int(value):
                 selected[field] = value
+        if include_delivery and code == "created" and event.get("response_delivery") == "dropped":
+            selected["response_delivery"] = "dropped"
         projected.append(selected)
     unambiguous = [
         event for event in projected if len(tenants_by_request[event["request_id"]]) == 1
@@ -149,18 +170,39 @@ def _project_sql(raw: object, case: _Case) -> list[dict[str, object]]:
     return []
 
 
-def _is_http_url(value: object) -> bool:
+def _http_url_path(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > 8192 or any(char.isspace() for char in value):
-        return False
+        return None
     try:
         url = urlsplit(value)
-        return url.scheme in {"http", "https"} and bool(url.hostname)
+        if url.scheme in {"http", "https"} and url.hostname:
+            return url.path
     except ValueError:
-        return False
+        return None
+    return None
+
+
+def _har_request_id(headers: object) -> str | None:
+    if not isinstance(headers, list):
+        return None
+    for header in headers[:_MAX_HEADERS]:
+        if not isinstance(header, Mapping):
+            continue
+        name, value = header.get("name"), header.get("value")
+        if (
+            isinstance(name, str)
+            and name.lower() in _REQUEST_ID_HEADERS
+            and isinstance(value, str)
+            and 0 < len(value) <= 256
+            and value.isprintable()
+            and not value.isspace()
+        ):
+            return value
+    return None
 
 
 def inspect_har(raw: object) -> dict[str, object]:
-    """Validate relevant HAR metadata and return counts without echoing capture fields."""
+    """Summarize bounded HAR metadata and alias identifiers within this capture only."""
     log = raw.get("log") if isinstance(raw, Mapping) else None
     entries = log.get("entries") if isinstance(log, Mapping) else None
     if not isinstance(entries, list):
@@ -172,25 +214,35 @@ def inspect_har(raw: object) -> dict[str, object]:
             "unreviewed_entries": 0,
             "issues": {"missing_entries_array": 1},
             "status_counts": {},
+            "requests": [],
         }
 
     issues: Counter[str] = Counter()
     statuses: Counter[str] = Counter()
-    for entry in entries[:_MAX_ROWS]:
+    aliases: dict[str, str] = {}
+    requests: list[dict[str, object]] = []
+    for index, entry in enumerate(entries[:_MAX_ROWS], 1):
         if not isinstance(entry, Mapping):
             issues["entry_not_object"] += 1
             continue
         request = entry.get("request")
         response = entry.get("response")
-        method = request.get("method") if isinstance(request, Mapping) else None
+        if not isinstance(request, Mapping):
+            issues["invalid_request_metadata"] += 1
+            continue
+        method = request.get("method")
+        path = _http_url_path(request.get("url"))
         if (
             not isinstance(method, str)
             or method not in _HTTP_METHODS
-            or not _is_http_url(request.get("url"))
+            or path is None
         ):
             issues["invalid_request_metadata"] += 1
             continue
-        status = response.get("status") if isinstance(response, Mapping) else None
+        if not isinstance(response, Mapping):
+            issues["invalid_response_status"] += 1
+            continue
+        status = response.get("status")
         if type(status) is not int or (status != 0 and not 100 <= status <= 599):
             issues["invalid_response_status"] += 1
             continue
@@ -201,6 +253,17 @@ def inspect_har(raw: object) -> dict[str, object]:
             issues["invalid_time"] += 1
             continue
         statuses[str(status)] += 1
+        row = {
+            "entry": index,
+            "method": method,
+            "route": path if path in _HAR_ROUTES else "[redacted]",
+            "status": status,
+            "duration_ms": time_ms,
+        }
+        request_id = _har_request_id(response.get("headers")) or _har_request_id(request.get("headers"))
+        if request_id is not None:
+            row["request_alias"] = aliases.setdefault(request_id, f"har-{len(aliases) + 1}")
+        requests.append(row)
 
     return {
         "capture_structure": "valid",
@@ -210,7 +273,60 @@ def inspect_har(raw: object) -> dict[str, object]:
         "unreviewed_entries": max(0, len(entries) - _MAX_ROWS),
         "issues": dict(sorted(issues.items())),
         "status_counts": dict(sorted(statuses.items())),
+        "requests": requests,
     }
+
+
+def _rate_limit_update(events: list[dict[str, object]], blocked: list[dict[str, object]]) -> str:
+    guidance = "Wait for the Retry-After interval before retrying. Share request IDs with support if limiting continues."
+    if not blocked:
+        return f"The supplied evidence shows no rate-limited requests. {guidance}"
+
+    affected = {(event["tenant"], event.get("tick")) for event in blocked}
+    blocked_count = len({event["request_id"] for event in blocked})
+    if len(affected) != 1:
+        return f"The rate limit blocked {blocked_count} requests in the observed bursts. {guidance}"
+
+    tenant, tick = next(iter(affected))
+    if not isinstance(tick, int):
+        return f"The rate limit blocked {blocked_count} requests for the affected tenant. {guidance}"
+
+    burst_count = len({
+        event["request_id"] for event in events if event["tenant"] == tenant and event.get("tick") == tick
+    })
+    retry_after = [event["retry_after"] for event in blocked if _bounded_int(event.get("retry_after"))]
+    recovery = ""
+    if len(retry_after) == len(blocked):
+        retry_at = tick + max(retry_after)
+        if any(
+            event["tenant"] == tenant
+            and event["code"] == "usage_ok"
+            and isinstance(event.get("tick"), int)
+            and event["tick"] > tick
+            and event["tick"] >= retry_at
+            for event in events
+        ):
+            recovery = " A later request from the same tenant succeeded after the retry window."
+    return f"The rate limit blocked {blocked_count} of {burst_count} requests during the burst.{recovery} {guidance}"
+
+
+def _lost_order_update(
+    events: list[dict[str, object]], sql_checks: list[dict[str, object]], guidance: str
+) -> str:
+    for index, event in enumerate(events):
+        if event.get("response_delivery") != "dropped":
+            continue
+        tenant = event["tenant"]
+        detail = "The order committed, but its response was lost before reaching the client."
+        if (
+            any(row["tenant"] == tenant and row["code"] == "replayed" for row in events[index + 1:])
+            and sql_checks
+            and sql_checks[0]["rows"].count([tenant, 1]) == 1
+            and sum(row[0] == tenant for row in sql_checks[0]["rows"]) == 1
+        ):
+            detail += " The API recognized the same-key retry as a replay and left one stored order."
+        return f"{detail} {guidance}"
+    return f"The supplied evidence does not confirm a lost order response. {guidance}"
 
 
 def build_packet(report: Mapping[str, object]) -> dict[str, object]:
@@ -236,29 +352,47 @@ def build_packet(report: Mapping[str, object]) -> dict[str, object]:
         raise ValueError("Unsupported escalation fixture")
 
     case = _CASES[case_name]
-    events, omitted_rows = _project_events(report.get("events"), case)
-    failed = [event for event in events if event["status"] >= 400]
+    events, omitted_rows = _project_events(
+        report.get("events"), case, include_delivery=case_name == "lost-order-response"
+    )
+    contract_rejections = {event["request_id"] for event in events if event["code"] == "idempotency_conflict"}
+    failed = [event for event in events if event["status"] >= 400 and event["code"] != "idempotency_conflict"]
+    dropped = [event for event in events if event.get("response_delivery") == "dropped"]
     failed_requests = {event["request_id"] for event in failed}
-    affected_tenants = {event["tenant"] for event in failed}
+    affected_tenants = {event["tenant"] for event in failed + dropped}
     seen_requests = {event["request_id"] for event in events}
     seen_tenants = {event["tenant"] for event in events}
-    return {
-        "case": case_name,
-        "customer_update": (
+    sql_checks = _project_sql(report.get("sql_checks"), case)
+    if case_name == "rate-limit":
+        customer_update = _rate_limit_update(events, failed)
+    elif case_name == "lost-order-response":
+        customer_update = _lost_order_update(events, sql_checks, case.customer_action)
+    elif contract_rejections:
+        customer_update = (
+            "The API rejected an order request that reused a key with different order details. "
+            f"{case.customer_action} Share both request IDs with support if the conflict persists."
+        )
+    else:
+        customer_update = (
             f"The local reproduction observed failures on {len(failed_requests)} of "
             f"{len(seen_requests)} fixture requests. {case.customer_action}"
-        ),
+        )
+    return {
+        "case": case_name,
+        "customer_update": customer_update,
         "engineering": {
             "reproduction": list(case.reproduction),
             "impact": {
                 "scope": "accepted evidence in this local fixture",
                 "requests_observed": len(seen_requests),
                 "requests_with_failure": len(failed_requests),
+                "requests_with_expected_rejection": len(contract_rejections),
+                "requests_with_lost_response": len({event["request_id"] for event in dropped}),
                 "tenants_observed": len(seen_tenants),
                 "affected_tenants": len(affected_tenants),
                 "omitted_event_rows": omitted_rows,
             },
             "request_chronology": events,
-            "sql_checks": _project_sql(report.get("sql_checks"), case),
+            "sql_checks": sql_checks,
         },
     }
