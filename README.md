@@ -23,6 +23,8 @@ To run with Docker, build with `docker build -t api-incident-lab .`, then run `d
 
 Review the [sample engineering handoff](sample-escalation.json) or run `python3 -m incident_kit --har capture.har --output escalation.json` to diagnose a local Chrome, Firefox, or other HAR export up to 64 MiB. Counts cover the entire capture, including failures after the first 1,000 entries. The engineering packet keeps at most 1,000 request rows and prioritizes failed responses. Keep the raw capture local and share only the reviewed output.
 
+Each detail row identifies the source entry number, an endpoint label grouped by origin and path, and the request start time in UTC when the capture supplied one. To look up the original request ID privately for entry 18, run `python3 -m incident_kit --har capture.har --request-id 18`. Shareable packets carry aliases.
+
 ## Results
 
 | Reproduction | Observed evidence | Support decision |
