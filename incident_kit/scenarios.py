@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from http.client import RemoteDisconnected
 from threading import Barrier
 
 from .service import LabServer, local_service, request
@@ -62,6 +63,41 @@ def run_idempotency_conflict(server: LabServer) -> dict[str, object]:
     }
 
 
+def run_lost_order_response(server: LabServer) -> dict[str, object]:
+    payload = {"idempotency_key": "fixture-order", "amount": 5}
+    try:
+        request(server, "/v1/orders", payload=payload)
+    except RemoteDisconnected:
+        committed = server.events[-1]
+    else:
+        raise RuntimeError("The fixture returned a response instead of closing the connection.")
+
+    counts_after_loss = dict(server.inspect(ORDERS_CHECK)["rows"])
+    replay = request(server, "/v1/orders", payload=payload)
+    counts_after_replay = dict(server.inspect(ORDERS_CHECK)["rows"])
+
+    # The separate tenant demonstrates the effect of changing the retry key.
+    control_tenant = "tenant-2"
+    request(server, "/v1/orders", tenant=control_tenant, payload=payload)
+    request(
+        server,
+        "/v1/orders",
+        tenant=control_tenant,
+        payload={**payload, "idempotency_key": "fixture-new-order"},
+    )
+    control_counts = dict(server.inspect(ORDERS_CHECK)["rows"])
+    return {
+        "committed_request_id": committed["request_id"],
+        "replay_request_id": replay["request_id"],
+        "initial_response_received": False,
+        "same_key_retry_status": replay["status"],
+        "orders_after_response_loss": counts_after_loss["tenant-1"],
+        "orders_after_same_key_retry": counts_after_replay["tenant-1"],
+        "control_tenant": control_tenant,
+        "control_orders_after_new_key": control_counts[control_tenant],
+    }
+
+
 def run_webhook_retry(server: LabServer) -> dict[str, object]:
     event = {"delivery_id": "fixture-delivery"}
     unavailable = request(server, "/v1/webhook", tick=1, payload=event)
@@ -79,6 +115,7 @@ LIVE_CASES: Cases = {
     "refresh-race": ("Concurrent refresh generation rotation", REFRESH_CHECK, run_refresh_race),
     "rate-limit": ("Tenant burst exceeds a fixed-window quota", USAGE_CHECK, run_rate_limit),
     "idempotency-conflict": ("An idempotency key is reused for different content", ORDERS_CHECK, run_idempotency_conflict),
+    "lost-order-response": ("Order commits before the HTTP response is lost", ORDERS_CHECK, run_lost_order_response),
     "webhook-retry": ("A retry after temporary webhook unavailability", WEBHOOK_CHECK, run_webhook_retry),
 }
 CASE_NAMES = (*LIVE_CASES, "malformed-har")
@@ -115,7 +152,7 @@ def run_case(name: str) -> Report:
             "har": har_fixture(),
         }
     title, query, reproduce = LIVE_CASES[name]
-    with local_service() as api:
+    with local_service(drop_order_response=name == "lost-order-response") as api:
         observations = reproduce(api)
         return {
             "case": name,

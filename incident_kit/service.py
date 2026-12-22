@@ -131,17 +131,27 @@ ROUTES: dict[tuple[str, str], Handler] = {
 class LabServer(ThreadingHTTPServer):
     """Bind an ephemeral port and own all events and state for one case."""
 
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: Path, *, drop_order_response: bool = False) -> None:
         self.database = database
         self.events: list[dict[str, object]] = []
         self.lock = Lock()
+        self._drop_order_response = drop_order_response
         super().__init__(("127.0.0.1", 0), LabHandler)
 
-    def record(self, event: dict[str, object]) -> str:
+    def record(self, event: dict[str, object]) -> tuple[str, bool]:
+        """Log a committed outcome and consume the one-shot lab fault, if set."""
         with self.lock:
             request_id = "req-" + str(len(self.events) + 1)
+            drop_response = (
+                self._drop_order_response
+                and event["route"] == "/v1/orders"
+                and event["code"] == "created"
+            )
+            if drop_response:
+                self._drop_order_response = False
+                event["response_delivery"] = "dropped"
             self.events.append({"request_id": request_id, **event})
-            return request_id
+            return request_id, drop_response
 
     def inspect(self, query: str) -> dict[str, object]:
         # The only callers supply static fixture queries. The read-only mode
@@ -184,7 +194,11 @@ class LabHandler(BaseHTTPRequestHandler):
         }
         if response.retry_after is not None:
             event["retry_after"] = response.retry_after
-        request_id = self.server.record(event)
+        request_id, drop_response = self.server.record(event)
+        if drop_response:
+            # execute() has committed. Close the socket without sending headers.
+            self.close_connection = True
+            return
         body = b"" if response.status == 204 else json.dumps({"code": response.code}).encode("ascii")
         self.send_response(response.status)
         self.send_header("Content-Type", "application/json")
@@ -212,13 +226,13 @@ class LabHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def local_service() -> Iterator[LabServer]:
+def local_service(*, drop_order_response: bool = False) -> Iterator[LabServer]:
     with TemporaryDirectory(prefix="incident-kit-") as directory:
         database = Path(directory) / "lab.sqlite"
         with closing(sqlite3.connect(database)) as db, db:
             db.executescript(SCHEMA)
             db.executemany("INSERT INTO refresh_sessions VALUES (?, 1, 30, 0)", [(tenant,) for tenant in TENANTS])
-        with LabServer(database) as server:
+        with LabServer(database, drop_order_response=drop_order_response) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             thread.start()
             try:
