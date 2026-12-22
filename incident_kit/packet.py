@@ -15,6 +15,16 @@ _REQUEST_ID = re.compile(r"req-[1-9][0-9]{0,7}")
 _TENANT_ID = re.compile(r"tenant-[1-9][0-9]{0,7}")
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _REQUEST_ID_HEADERS = frozenset({"x-request-id", "request-id", "x-correlation-id"})
+_CAPTURE_STATUS_DESCRIPTIONS = {
+    "0": "without an HTTP response",
+    "401": "HTTP 401 (authentication required)",
+    "403": "HTTP 403 (forbidden)",
+    "429": "HTTP 429 (rate limiting)",
+    "500": "HTTP 500 (server error)",
+    "502": "HTTP 502 (bad gateway)",
+    "503": "HTTP 503 (service unavailable)",
+    "504": "HTTP 504 (gateway timeout)",
+}
 
 
 @dataclass(frozen=True)
@@ -212,6 +222,7 @@ def inspect_har(raw: object) -> dict[str, object]:
             "valid_entries": 0,
             "malformed_entries": 0,
             "unreviewed_entries": 0,
+            "omitted_request_rows": 0,
             "issues": {"missing_entries_array": 1},
             "status_counts": {},
             "requests": [],
@@ -220,8 +231,9 @@ def inspect_har(raw: object) -> dict[str, object]:
     issues: Counter[str] = Counter()
     statuses: Counter[str] = Counter()
     aliases: dict[str, str] = {}
-    requests: list[dict[str, object]] = []
-    for index, entry in enumerate(entries[:_MAX_ROWS], 1):
+    failures: list[dict[str, object]] = []
+    other: list[dict[str, object]] = []
+    for index, entry in enumerate(entries, 1):
         if not isinstance(entry, Mapping):
             issues["entry_not_object"] += 1
             continue
@@ -247,12 +259,17 @@ def inspect_har(raw: object) -> dict[str, object]:
             issues["invalid_response_status"] += 1
             continue
         time_ms = entry.get("time")
-        if "time" in entry and (
+        if type(time_ms) in (int, float) and time_ms == -1:
+            time_ms = None  # Browser exporters can use -1 for unavailable timing.
+        elif "time" in entry and (
             type(time_ms) not in (int, float) or not 0 <= time_ms <= 86_400_000
         ):
             issues["invalid_time"] += 1
             continue
         statuses[str(status)] += 1
+        details = failures if status == 0 or status >= 400 else other
+        if len(details) == _MAX_ROWS:
+            continue
         row = {
             "entry": index,
             "method": method,
@@ -263,18 +280,47 @@ def inspect_har(raw: object) -> dict[str, object]:
         request_id = _har_request_id(response.get("headers")) or _har_request_id(request.get("headers"))
         if request_id is not None:
             row["request_alias"] = aliases.setdefault(request_id, f"har-{len(aliases) + 1}")
-        requests.append(row)
+        details.append(row)
 
+    requests = sorted(failures + other[:_MAX_ROWS - len(failures)], key=lambda row: row["entry"])
     return {
         "capture_structure": "valid",
         "entry_count": len(entries),
         "valid_entries": statuses.total(),
         "malformed_entries": issues.total(),
-        "unreviewed_entries": max(0, len(entries) - _MAX_ROWS),
+        "unreviewed_entries": 0,
+        "omitted_request_rows": statuses.total() - len(requests),
         "issues": dict(sorted(issues.items())),
         "status_counts": dict(sorted(statuses.items())),
         "requests": requests,
     }
+
+
+def _har_update(summary: dict[str, object]) -> str:
+    if not summary["valid_entries"]:
+        return (
+            "The capture had no usable request and response entries. "
+            "Record the affected action in a fresh capture and share it through the agreed support channel."
+        )
+
+    counts = summary["status_counts"]
+    outcomes = [
+        f"{count} {_CAPTURE_STATUS_DESCRIPTIONS.get(code, f'HTTP {code}')}"
+        for code, count in counts.items()
+        if code == "0" or int(code) >= 400
+    ]
+    update = f"We reviewed {summary['valid_entries']} usable requests in the capture."
+    if outcomes:
+        update += " Observed responses included " + ", ".join(outcomes) + "."
+    else:
+        update += " The usable entries show no HTTP errors or missing responses."
+    if "429" in counts:
+        update += " Pace repeat requests and honor Retry-After when the service supplies it."
+    if any(int(code) >= 500 for code in counts) or "0" in counts:
+        update += " Send the failed request times and any request IDs to support for server-side correlation."
+    if summary["malformed_entries"]:
+        update += f" {summary['malformed_entries']} capture entries lacked usable metadata."
+    return update
 
 
 def _rate_limit_update(events: list[dict[str, object]], blocked: list[dict[str, object]]) -> str:
@@ -393,17 +439,14 @@ def _lost_order_update(
 def build_packet(report: Mapping[str, object]) -> dict[str, object]:
     """Build separate customer and engineering sections from a supported lab case."""
     case_name = report.get("case")
-    if case_name == "malformed-har":
+    if case_name in ("malformed-har", "har-capture"):
         summary = inspect_har(report.get("har"))
         return {
             "case": case_name,
-            "customer_update": (
-                "We reviewed the capture metadata. If any entry is malformed, "
-                "export a fresh capture with private fields removed, then share it "
-                "through the agreed support channel."
-            ),
+            "customer_update": _har_update(summary),
             "engineering": {
-                "reproduction": ["Run the malformed-HAR fixture and examine the validation counts."],
+                "reproduction": ["Review the failed entry numbers in the local capture and correlate "
+                                 "their timestamps and request IDs with service logs."],
                 "har_review": summary,
                 "impact": {"scope": "capture metadata", "customer_impact": "unverified"},
                 "sql_checks": [],

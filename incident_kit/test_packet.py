@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from .packet import build_packet, inspect_har
@@ -312,18 +316,46 @@ class HarReviewTests(unittest.TestCase):
         entries = [
             {"request": {"method": "GET", "url": "https://fixture.invalid/v1/orders"},
              "response": {"status": 200}, "time": value}
-            for value in (-1, True, float("inf"), "private-timing-value", None)
+            for value in (-2, True, float("inf"), "private-timing-value", None)
         ]
         result = inspect_har({"log": {"entries": entries}})
         self.assertEqual(result["issues"], {"invalid_time": 5})
         self.assertEqual(result["requests"], [])
         self.assertNotIn("private-timing-value", json.dumps(result))
 
-    def test_har_review_reports_unreviewed_rows_at_the_processing_limit(self) -> None:
-        result = inspect_har({"log": {"entries": ["malformed"] * 1001}})
-        self.assertEqual(result["entry_count"], 1001)
-        self.assertEqual(result["malformed_entries"], 1000)
-        self.assertEqual(result["unreviewed_entries"], 1)
+    def test_har_cli_reviews_large_capture_and_keeps_failures_after_detail_limit(self) -> None:
+        request = {
+            "method": "GET", "url": "https://private-host.invalid/account/path?key=private-route",
+            "headers": [{"name": "Authorization", "value": "private-auth"}],
+        }
+        entries = [{"request": request, "response": {"status": 200}}] * 1001
+        entries.extend(
+            {"request": request, "response": {"status": status}, "time": -1}
+            for status in (429, 429, 429, 429, 429, 429, 500, 504)
+        )
+        entries[0] = {
+            "request": request,
+            "response": {"status": 200, "content": {"text": "private-body" * 100_000}},
+        }
+        with TemporaryDirectory() as directory:
+            capture = Path(directory, "capture.har")
+            capture.write_text(json.dumps({"log": {"entries": entries}}))
+            self.assertGreater(capture.stat().st_size, 1024 * 1024)
+            result = subprocess.run(
+                [sys.executable, "-m", "incident_kit", "--har", str(capture)],
+                capture_output=True, text=True, check=True,
+            )
+        packet, = json.loads(result.stdout)
+        self.assertEqual(packet["case"], "har-capture")
+        for observed in ("6 HTTP 429", "1 HTTP 500", "1 HTTP 504", "Retry-After"):
+            self.assertIn(observed, packet["customer_update"])
+        self.assertNotIn("private-", result.stdout)
+        evidence = packet["engineering"]["har_review"]
+        self.assertEqual(evidence["valid_entries"], 1009)
+        self.assertEqual(evidence["omitted_request_rows"], 9)
+        self.assertEqual(evidence["requests"][-1]["status"], 504)
+        self.assertIsNone(evidence["requests"][-1]["duration_ms"])
+        self.assertEqual(evidence["unreviewed_entries"], 0)
 
 
 if __name__ == "__main__":

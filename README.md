@@ -21,7 +21,7 @@ Inspect a lost response with `python3 -m incident_kit --case lost-order-response
 
 To run with Docker, build with `docker build -t api-incident-lab .`, then run `docker run --rm --network none api-incident-lab`. The service binds to loopback on an ephemeral port. Five cases use real local HTTP and transactional SQLite. The HAR case reads a synthetic browser network capture.
 
-Review the [sample engineering handoff](sample-escalation.json) or use `--har capture.har` to check metadata from a local capture. Keep the raw capture local and share only the reviewed output.
+Review the [sample engineering handoff](sample-escalation.json) or run `python3 -m incident_kit --har capture.har --output escalation.json` to diagnose a local Chrome, Firefox, or other HAR export up to 64 MiB. Counts cover the entire capture, including failures after the first 1,000 entries. The engineering packet keeps at most 1,000 request rows and prioritizes failed responses. Keep the raw capture local and share only the reviewed output.
 
 ## Results
 
@@ -47,6 +47,7 @@ flowchart LR
 - Request IDs connect individual responses to structured events. The impact tally counts unique fixture requests and keeps the control tenant visible.
 - The customer update explains impact and next steps. The internal packet gives exact reproduction steps, event chronology, and allowlisted SQL with observed rows.
 - HAR handling keeps bounded status, timing, method, and known route metadata. It replaces other paths and source request identifiers with safe labels. Customer packets exclude source URLs, bodies, and credentials.
+- HAR customer updates list the observed status codes and counts. Rate limits get retry guidance, and 5xx responses and requests without a response get a server-log correlation step. A browser capture establishes what its requests received. Wider impact and root cause require server evidence.
 
 ## Limitations
 

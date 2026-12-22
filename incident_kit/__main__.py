@@ -8,12 +8,13 @@ from .packet import build_packet
 from .scenarios import CASE_NAMES, run_cases
 
 MAX_INPUT_BYTES = 1024 * 1024
+MAX_HAR_BYTES = 64 * MAX_INPUT_BYTES
 
 
-def load_input(path: Path) -> object:
+def load_input(path: Path, limit: int = MAX_INPUT_BYTES) -> object:
     with path.open("rb") as source:
-        contents = source.read(MAX_INPUT_BYTES + 1)
-    if len(contents) > MAX_INPUT_BYTES:
+        contents = source.read(limit + 1)
+    if len(contents) > limit:
         raise ValueError("Input size limit exceeded")
     return json.loads(contents)
 
@@ -29,12 +30,13 @@ def main() -> None:
     if args.output is not None and args.output.exists():
         parser.error("Choose an output path that does not already exist.")
     if args.input is not None or args.har is not None:
+        limit = MAX_HAR_BYTES if args.har is not None else MAX_INPUT_BYTES
         try:
-            data = load_input(args.input or args.har)
+            data = load_input(args.input or args.har, limit)
         except (OSError, ValueError, RecursionError):
-            parser.error("Input must be a readable JSON file (up to 1 MiB).")
+            parser.error(f"Input must be a readable JSON file (up to {limit // MAX_INPUT_BYTES} MiB).")
         if args.har is not None:
-            reports = [{"case": "malformed-har", "har": data}]
+            reports = [{"case": "har-capture", "har": data}]
         elif isinstance(data, dict) and isinstance(data.get("case"), str) and data["case"] in CASE_NAMES:
             reports = [data]
         else:
